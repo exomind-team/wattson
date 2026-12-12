@@ -29,6 +29,12 @@ enum Commands {
     },
     /// Continuous JSON output (one snapshot per second)
     Watch,
+    /// Windows 任务栏的本地只读管道，关闭标准输入时退出。
+    #[command(hide = true)]
+    PowerStream {
+        #[arg(long)]
+        port: String,
+    },
     /// Configuration management
     Config {
         #[command(subcommand)]
@@ -138,6 +144,7 @@ fn main() {
     match cli.command.unwrap_or(Commands::Gui { demo: false }) {
         Commands::Read { duration } => cmd_read(&config, duration),
         Commands::Watch => cmd_watch(&config),
+        Commands::PowerStream { port } => cmd_power_stream(&config, &port),
         Commands::Config { action } => cmd_config(&mut config, action),
         Commands::Tui { refresh } => cmd_tui(&config, refresh),
         Commands::Gui { demo } => cmd_gui(&config, demo),
@@ -152,6 +159,39 @@ fn main() {
         Commands::Cost => cmd_cost(&config),
         Commands::Ports => cmd_ports(),
     }
+}
+
+fn cmd_power_stream(config: &Config, port: &str) {
+    use std::io::Write;
+    // 一个进程持有一个串口。桌面进程正常退出或崩溃时，管道 EOF 都会终止采集。
+    let monitor = PsuMonitor::new(port, resolve_mode(config))
+        .with_profile(resolve_profile(config))
+        .with_poll_interval(Duration::from_secs(2));
+    let Ok(handle) = monitor.start() else {
+        std::process::exit(1);
+    };
+    let (stop, shutdown) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Windows 的父进程可能在流开头写入编码标记，只把 EOF 当成退出。
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let _ = stop.send(());
+    });
+    let mut out = std::io::stdout().lock();
+    loop {
+        let sample = handle.latest_power();
+        // 不在桌面管道中传输设备序列号，缺数保留为 null。
+        let line = serde_json::json!({
+            "connected": handle.is_connected(),
+            "watts": sample.map(|(w, _)| w),
+            "age_ms": sample.map(|(_, at)| at.elapsed().as_millis()),
+        });
+        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err()
+            || shutdown.recv_timeout(Duration::from_secs(1)).is_ok()
+        {
+            break;
+        }
+    }
+    handle.stop();
 }
 
 fn cmd_read(config: &Config, duration: u64) {

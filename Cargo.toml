@@ -1,6 +1,6 @@
 [package]
 name = "wattson"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Universal digital PSU monitoring library — read real-time power consumption via serial protocols"
 authors = ["ExoMind Team"]
@@ -10,6 +10,7 @@ readme = "README.md"
 keywords = ["psu", "power-supply", "serial", "monitoring", "energy"]
 categories = ["hardware-support", "embedded"]
 exclude = [
+    "desktop/",
     "logs/**",
     "tools/**",
     "target/**",

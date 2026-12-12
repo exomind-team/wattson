@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <Version>0.4.0</Version>
+    <AssemblyName>Wattson.Desktop</AssemblyName>
+    <RootNamespace>Wattson.Desktop</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Wattson.ico</ApplicationIcon>
+    <Product>Wattson</Product>
+    <Description>Wattson 任务栏功耗监控</Description>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Wattson.Desktop.Tests" />
+  </ItemGroup>
+</Project>

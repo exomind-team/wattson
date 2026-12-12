@@ -1,10 +1,8 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use serialport::SerialPort;
 
 use crate::data::{DeviceProfile, PsuSnapshot};
 use crate::error::{Result, WattsonError};
@@ -13,9 +11,9 @@ use crate::protocol::{self, FanMode, PacketType, QUERY_CMD};
 /// Communication mode
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
-    /// Listen for PSU broadcasts without sending commands
+    /// 握手后监听设备广播，不主动轮询。仍可显式下发风扇命令。
     Passive,
-    /// Periodically send query commands to request data
+    /// 主动模式，定期发送查询命令。
     Active,
 }
 
@@ -38,7 +36,8 @@ struct PsuState {
     snapshot: PsuSnapshot,
     ac_history: Vec<f64>,
     dc_history: Vec<f64>,
-    ac_ema: Option<f64>,
+    // 平滑后的交流输入及其接收时刻，只有有效的 0x04 包能更新。
+    last_power: Option<(f64, Instant)>,
     last_update: Option<Instant>,
 }
 
@@ -52,7 +51,7 @@ impl PsuState {
             snapshot: PsuSnapshot::default(),
             ac_history: Vec::with_capacity(16),
             dc_history: Vec::with_capacity(16),
-            ac_ema: None,
+            last_power: None,
             last_update: None,
         }
     }
@@ -78,6 +77,16 @@ impl PsuHandle {
             .unwrap_or(f64::INFINITY);
         snap.meta.poll_ms = *self.poll_ms.lock().unwrap();
         snap
+    }
+
+    /// 获取平滑后的交流输入功率（瓦）和接收时刻。
+    /// 断开、尚无有效功率包或超过 5 秒与 3 个轮询周期中的较大值时返回 None。
+    pub fn latest_power(&self) -> Option<(f64, Instant)> {
+        let state = self.state.lock().unwrap();
+        let (watts, received_at) = state.last_power?;
+        let timeout = Duration::from_millis(self.poll_ms().saturating_mul(3).max(5_000));
+        (state.snapshot.meta.connected && received_at.elapsed() <= timeout)
+            .then_some((watts, received_at))
     }
 
     /// Check if the monitor is connected
@@ -210,21 +219,14 @@ fn reader_loop(
     commands_rx: Receiver<CommandRequest>,
 ) {
     while !*stop.lock().unwrap() {
+        // 按轮询周期设置读取超时。慢速采集减少 CH340 空闲读请求，快速轮询保持响应。
+        let read_timeout_ms = (*poll_ms.lock().unwrap() / 4).clamp(50, 500);
         match serialport::new(&port, baud)
-            .timeout(Duration::from_millis(100))
+            .timeout(Duration::from_millis(read_timeout_ms))
             .open()
         {
             Ok(mut serial) => {
-                {
-                    let mut s = state.lock().unwrap();
-                    s.snapshot.meta.connected = true;
-                }
                 log::info!("Connected to {}", port);
-
-                // Always send query command at startup to trigger device model/serial broadcasts
-                let _ = serial.write(&QUERY_CMD);
-                log::debug!("Sent initial QUERY_CMD to {}", port);
-
                 if let Err(e) = read_frames(
                     &mut *serial,
                     mode,
@@ -261,18 +263,33 @@ fn reader_loop(
 }
 
 fn read_frames(
-    serial: &mut dyn SerialPort,
-    _mode: Mode,
+    serial: &mut (impl Read + Write + ?Sized),
+    mode: Mode,
     profile: &DeviceProfile,
     poll_ms: &Arc<Mutex<u64>>,
     state: &SharedState,
     stop: &Arc<Mutex<bool>>,
     commands_rx: &Receiver<CommandRequest>,
 ) -> Result<()> {
+    {
+        // 换线或重连时设备可能变化，只保留累计错误计数，丢弃上次的遥测和滤波状态。
+        let mut s = state.lock().unwrap();
+        let errors = s.snapshot.meta.error_count;
+        *s = PsuState::new();
+        s.snapshot.meta.error_count = errors;
+        s.snapshot.meta.connected = true;
+    }
+    // 两种模式都先握手一次。维持原有行为，写入失败仍可接收设备广播。
+    if let Err(error) = serial.write_all(&QUERY_CMD) {
+        log::warn!("串口首次握手失败，继续监听设备广播：{error}");
+    }
+
     let mut buf = Vec::with_capacity(4096);
     let mut read_buf = [0u8; 512];
     let mut last_query = Instant::now();
-    let mut model_retry_at = Some(Instant::now() + Duration::from_secs(3));
+    // 被动模式只在打开串口时握手，不定时重试型号查询。
+    let mut model_retry_at =
+        (mode == Mode::Active).then(|| Instant::now() + Duration::from_secs(3));
 
     while !*stop.lock().unwrap() {
         // Read available bytes
@@ -282,6 +299,8 @@ fn read_frames(
             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => return Err(WattsonError::Io(e)),
         }
+        // 写控制帧可能阻塞，先记录本批字节的接收时间。
+        let received_at = Instant::now();
 
         while let Ok(request) = commands_rx.try_recv() {
             let result = process_command(serial, &request.command);
@@ -290,8 +309,9 @@ fn read_frames(
         }
 
         // Periodic query: use dynamic poll interval from shared state
-        let query_interval = Duration::from_millis(*poll_ms.lock().unwrap());
-        if last_query.elapsed() > query_interval {
+        if mode == Mode::Active
+            && last_query.elapsed() > Duration::from_millis(*poll_ms.lock().unwrap())
+        {
             let _ = serial.write(&QUERY_CMD);
             last_query = Instant::now();
         }
@@ -313,7 +333,7 @@ fn read_frames(
         // Parse all complete frames
         while let Some((payload, consumed)) = protocol::find_frame(&buf) {
             if !payload.is_empty() {
-                process_payload(&payload, profile, state);
+                process_payload(&payload, profile, state, received_at);
             }
             buf = buf[consumed..].to_vec();
         }
@@ -333,7 +353,7 @@ fn reject_pending_commands(commands_rx: &Receiver<CommandRequest>) {
     }
 }
 
-fn process_command(serial: &mut dyn SerialPort, command: &SerialCommand) -> Result<()> {
+fn process_command(serial: &mut (impl Write + ?Sized), command: &SerialCommand) -> Result<()> {
     for frame in build_frames_for_command(command)? {
         serial.write_all(&frame)?;
         serial.flush()?;
@@ -376,7 +396,12 @@ fn build_frames_for_command(command: &SerialCommand) -> Result<Vec<Vec<u8>>> {
     }
 }
 
-fn process_payload(payload: &[u8], profile: &DeviceProfile, state: &SharedState) {
+fn process_payload(
+    payload: &[u8],
+    profile: &DeviceProfile,
+    state: &SharedState,
+    received_at: Instant,
+) {
     let pkt_type = PacketType::from(payload[0]);
     let mut s = state.lock().unwrap();
 
@@ -409,7 +434,7 @@ fn process_payload(payload: &[u8], profile: &DeviceProfile, state: &SharedState)
                 }
 
                 s.snapshot.meta.packet_count += 1;
-                s.last_update = Some(Instant::now());
+                s.last_update = Some(received_at);
             }
         }
         PacketType::ExtendedStatus => {
@@ -421,11 +446,11 @@ fn process_payload(payload: &[u8], profile: &DeviceProfile, state: &SharedState)
 
                 // AC power EMA smoothing (removes quantization noise without lagging real changes)
                 let raw_ac = data.ac_power;
-                let filtered_ac = match s.ac_ema {
-                    Some(ema) => ema + (raw_ac - ema) * AC_EMA_ALPHA,
+                let filtered_ac = match s.last_power {
+                    Some((ema, _)) => ema + (raw_ac - ema) * AC_EMA_ALPHA,
                     None => raw_ac,
                 };
-                s.ac_ema = Some(filtered_ac);
+                s.last_power = Some((filtered_ac, received_at));
                 s.snapshot.power.ac_input_w = filtered_ac;
 
                 // AC sliding average (uses filtered values)
@@ -448,7 +473,7 @@ fn process_payload(payload: &[u8], profile: &DeviceProfile, state: &SharedState)
                 }
 
                 s.snapshot.meta.packet_count += 1;
-                s.last_update = Some(Instant::now());
+                s.last_update = Some(received_at);
             }
         }
         PacketType::DeviceModel => {
@@ -514,6 +539,147 @@ mod tests {
 
     use super::*;
     use crate::protocol::{self, FanMode};
+
+    /// 模拟一次读超时后掉线，记录整个连接期间发出的字节。
+    #[derive(Default)]
+    struct TestPort {
+        timed_out: bool,
+        writes: Vec<u8>,
+    }
+
+    impl std::io::Read for TestPort {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if self.timed_out {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.timed_out = true;
+            thread::sleep(Duration::from_millis(1));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    impl Write for TestPort {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_test_session(mode: Mode, state: &SharedState) -> Vec<u8> {
+        let mut port = TestPort::default();
+        let (_, commands) = mpsc::channel();
+        // 测试用零轮询间隔，首轮读超时后主动模式应立即查询。
+        let result = read_frames(
+            &mut port,
+            mode,
+            &DeviceProfile::default(),
+            &Arc::new(Mutex::new(0)),
+            state,
+            &Arc::new(Mutex::new(false)),
+            &commands,
+        );
+        assert!(
+            matches!(result, Err(WattsonError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+        port.writes
+    }
+
+    #[test]
+    fn passive_mode_does_not_poll_after_handshake() {
+        let state = Arc::new(Mutex::new(PsuState::new()));
+        assert_eq!(run_test_session(Mode::Passive, &state), QUERY_CMD);
+    }
+
+    #[test]
+    fn active_mode_keeps_polling_after_handshake() {
+        let state = Arc::new(Mutex::new(PsuState::new()));
+        assert_eq!(run_test_session(Mode::Active, &state), QUERY_CMD.repeat(2));
+    }
+
+    fn connected_handle() -> PsuHandle {
+        let mut snapshot = PsuSnapshot::default();
+        snapshot.meta.connected = true;
+        test_handle_with_recorder(snapshot).0
+    }
+
+    /// 仅构造已知的扩展状态载荷，不假定外层帧的校验规则。
+    fn receive_power(handle: &PsuHandle, tenths_watt: u16, received_at: Instant) {
+        let mut payload = [0u8; 16];
+        payload[0] = 0x04;
+        payload[14..].copy_from_slice(&tenths_watt.to_be_bytes());
+        process_payload(
+            &payload,
+            &DeviceProfile::default(),
+            &handle.state,
+            received_at,
+        );
+    }
+
+    #[test]
+    fn power_requires_a_valid_ac_packet_and_an_open_connection() {
+        let handle = connected_handle();
+        assert_eq!(handle.latest_power(), None);
+        let now = Instant::now();
+        process_payload(&[0x04, 0], &DeviceProfile::default(), &handle.state, now);
+        assert_eq!(handle.latest_power(), None);
+        receive_power(&handle, 0, now);
+        assert_eq!(handle.latest_power(), Some((0.0, now)));
+        handle.state.lock().unwrap().snapshot.meta.connected = false;
+        assert_eq!(handle.latest_power(), None);
+    }
+
+    #[test]
+    fn only_ac_packets_update_smoothed_power_and_its_receive_time() {
+        let handle = connected_handle();
+        let now = Instant::now();
+        let last_ac = now - Duration::from_secs(1);
+        receive_power(&handle, 1000, last_ac - Duration::from_secs(1));
+        receive_power(&handle, 2000, last_ac);
+        let mut electrical = [0u8; 27];
+        electrical[0] = 0x02;
+        process_payload(&electrical, &DeviceProfile::default(), &handle.state, now);
+        assert_eq!(handle.latest_power(), Some((150.0, last_ac)));
+        assert_eq!(handle.latest().meta.packet_count, 3);
+    }
+
+    #[test]
+    fn power_expires_after_five_seconds_or_three_poll_intervals_whichever_is_longer() {
+        let handle = connected_handle();
+        let now = Instant::now();
+        receive_power(&handle, 1000, now - Duration::from_secs(6));
+        let mut electrical = [0u8; 27];
+        electrical[0] = 0x02;
+        process_payload(&electrical, &DeviceProfile::default(), &handle.state, now);
+        assert_eq!(handle.latest_power(), None);
+        receive_power(&handle, 1000, now - Duration::from_secs(4));
+        assert!(handle.latest_power().is_some());
+
+        let slow = connected_handle();
+        slow.set_poll_ms(5000);
+        receive_power(&slow, 1000, now - Duration::from_secs(16));
+        assert_eq!(slow.latest_power(), None);
+        receive_power(&slow, 1000, now - Duration::from_secs(14));
+        assert!(slow.latest_power().is_some());
+    }
+
+    #[test]
+    fn reconnect_discards_telemetry_and_filter_state() {
+        let handle = connected_handle();
+        receive_power(&handle, 1000, Instant::now());
+        run_test_session(Mode::Passive, &handle.state);
+        assert_eq!(handle.latest_power(), None);
+        assert!(handle.latest().meta.data_age_s.is_infinite());
+        assert_eq!(handle.latest().power.ac_input_w, 0.0);
+
+        let now = Instant::now();
+        handle.state.lock().unwrap().snapshot.meta.connected = true;
+        receive_power(&handle, 2000, now);
+        assert_eq!(handle.latest_power(), Some((200.0, now)));
+        assert_eq!(handle.latest().power.ac_input_avg_w, 200.0);
+    }
 
     #[test]
     fn build_frames_for_set_fan_mode_uses_single_short_frame() {

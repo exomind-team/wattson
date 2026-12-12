@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   build:
     strategy:
@@ -16,49 +19,72 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      # Pin Rust across CI and release / 测试与发版使用同一 Rust 版本
+      - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - name: Install system deps (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config libfontconfig1-dev
-      # Core build (no optional deps — fastest smoke test)
+      # Core build / 无可选依赖的核心构建
       - name: Build (core, no-default-features)
-        run: cargo build --no-default-features
-      # Full build (default = ["full"]) — same as before
+        run: cargo build --locked --no-default-features
       - name: Build (full)
-        run: cargo build --release --features full
+        run: cargo build --locked --release --features full
       - name: Test (full)
-        run: cargo test --features full
+        run: cargo test --locked --features full
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wattson-${{ matrix.os }}
+          if-no-files-found: error
           path: |
             target/release/wattson
             target/release/wattson.exe
 
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build desktop / 构建桌面程序
+        run: dotnet build desktop/Wattson.Desktop.csproj -c Release
+      - name: Test desktop / 测试桌面程序
+        run: dotnet run --project desktop/tests/Tests.csproj -c Release
+      - name: Check Windows PowerShell 5.1 scripts / 验证安装脚本
+        shell: powershell
+        run: |
+          foreach ($name in 'Install.ps1', 'Uninstall.ps1') {
+            $path = (Resolve-Path -LiteralPath "desktop/$name").Path
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            if ([BitConverter]::ToString($bytes, 0, 3) -ne 'EF-BB-BF') { throw "$name requires UTF-8 BOM" }
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+            if ($errors) { throw ($errors -join "`n") }
+          }
+
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config libfontconfig1-dev
-      # full features: --all-targets is safe here because tests are gated on their features
       - name: Clippy (full)
-        run: cargo clippy --all-targets --features full -- -D warnings
-      # core only: restrict to --lib so tests requiring gui/runtime are skipped
+        run: cargo clippy --locked --all-targets --features full -- -D warnings
+      # Library only / 核心模式跳过依赖图形界面的测试
       - name: Clippy (core, no-default-features)
-        run: cargo clippy --lib --no-default-features -- -D warnings
+        run: cargo clippy --locked --lib --no-default-features -- -D warnings
 
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt
       - run: cargo fmt --all --check

@@ -2,17 +2,25 @@
 
 # ⚡ Wattson
 
-**Universal Digital PSU Monitoring Library**
+**Windows taskbar power monitor & digital PSU toolkit**
 
 **Universal Digital PSU Monitoring Library — Energy Sensing Layer of the [ExoMind](https://github.com/exomind-team/exomind) Ecosystem**
 
-通用数字电源监控库 — [ExoMind](https://github.com/exomind-team/exomind) 生态的能量感知层
+整机功耗感知工具 · Windows 任务栏实时瓦数与数字电源监控
 
 [![License: CCOPL-1.0](https://img.shields.io/badge/License-CCOPL--1.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.95-orange.svg)](https://www.rust-lang.org/)
 [![CI](https://github.com/exomind-team/wattson/actions/workflows/ci.yml/badge.svg)](https://github.com/exomind-team/wattson/actions)
 
 </div>
+
+## ⚡ Windows 11 · 任务栏功耗
+
+[下载 v0.4.0](https://github.com/exomind-team/wattson/releases/tag/v0.4.0) · [安装与使用](docs/windows.md)
+
+解压 Windows x64 包，双击 `Wattson.Desktop.exe`，右键任务栏瓦数选择电源串口。单击展开最近一分钟的曲线、均值和峰值。可选登录启动，暂时停用时可释放串口。电源遥测尚待独立电表校准。
+
+Extract the Windows x64 archive, run `Wattson.Desktop.exe` and right-click the badge to select the PSU port. Click to view the last minute of power readings. The readings have not been calibrated against a wall meter.
 
 ---
 
@@ -20,7 +28,7 @@
 
 Digital PSUs (数字电源) expose real-time telemetry over USB — voltages, currents, temperatures, fan speed — but the vendor software (e.g., HiMOS) typically only refreshes once every 1–2 seconds, with no data export or cost tracking. For anyone who wants to:
 
-- **Monitor electricity costs** — know exactly how much it costs to run your PC per day/week/month
+- **Estimate electricity costs** — project daily, weekly and monthly costs from PSU telemetry
 - **Integrate power data** into research workflows, home automation, or dashboards
 - **Push the sampling rate** — Wattson queries at 300ms (3.3 Hz), 3–6× faster than vendor tools
 - **Understand the protocol** — reverse-engineer and document the binary serial protocol for future hardware
@@ -138,8 +146,9 @@ Daily est.  = session_avg_w × 24h / 1000 × price
 
 | Brand 品牌 | Series 系列 | Interface 接口 | Status 状态 |
 |------------|-------------|---------------|-------------|
-| Segotep 鑫谷 | DM series (DM-850G, **DM-1000G**, ...) | CH340 UART 115200-8N1 | ✅ Tested 已验证 |
-| Segotep 鑫谷 | KE series (KE-1300P) | CH340 UART 115200-8N1 | 🔧 Compatible 兼容 |
+| Segotep 鑫谷 | **DM-1000GD** | CH340 UART 115200-8N1 | Desktop live data · v0.4 任务栏真机读数 |
+| Segotep 鑫谷 | DM-1000G | CH340 UART 115200-8N1 | Previous dashboard · 旧版仪表盘记录 |
+| Segotep 鑫谷 | DM-850G, KE-1300P | CH340 UART 115200-8N1 | Desktop unverified · 任务栏待真机验证 |
 | *Others 其他* | *Contributions welcome 欢迎贡献* | — | — |
 
 ---

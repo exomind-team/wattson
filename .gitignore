@@ -1,5 +1,6 @@
 /target
-Cargo.lock
+/desktop/**/bin/
+/desktop/**/obj/
 *.log
 *.tsv
 wattson_history.json
